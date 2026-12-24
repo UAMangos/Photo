@@ -1,350 +1,354 @@
 package com.uamangos.photo.camera
 
+import android.content.ContentValues
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.media.Image
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.os.Build
+import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
-import androidx.camera.core.*
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
-import com.uamangos.photo.mediapipe.FaceLandmarker
+import androidx.lifecycle.LifecycleOwner
+import com.uamangos.photo.gl.PhotoRenderer
+import com.uamangos.photo.mediapipe.FaceLandmarkerHelper
 import com.uamangos.photo.ui.ScreenEffects
-import com.uamangos.photo.ui.UiCameraError
 import com.uamangos.photo.ui.UiCameraStatus
-import timber.log.Timber
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Bridges CameraX with the Compose UI and MediaPipe face landmarker.
+ * Связывает CameraX (фронтальная камера), MediaPipe Face Landmarker
+ * (LIVE_STREAM), OpenGL-рендерер и сохранение снимков в галерею (MediaStore).
  *
- * Responsibilities:
- *  - Bind/unbind CameraX preview + image analysis.
- *  - Forward NV21 frames to the MediaPipe FaceLandmarker (live-stream mode).
- *  - Provide the latest detected face to the GL/Compose layer.
- *  - Capture a photo: render the current preview frame (with effects) to a
- *    Bitmap and save it into the MediaStore "Pictures/Photo" album.
- *  - Exposes a small API for the UI: current face, screen effects, error state.
+ * Поток кадров:
+ *  - CameraX Preview -> SurfaceTexture -> OpenGL ES 3.0 ([PhotoRenderer]),
+ *    где применяются шейдерное сглаживание кожи и AR-маска;
+ *  - CameraX ImageAnalysis -> NV21 -> JPEG/Bitmap -> MediaPipe detectAsync
+ *    (478 точек) -> [latestLandmarks] для рендерера.
  */
-class CameraController {
+class CameraController(context: Context) {
 
-    /** Single-thread executor for all MediaPipe analysis work. */
-    val analysisExecutor: ExecutorService =
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "photo-analysis")
-        }
+    private val appContext = context.applicationContext
+    private val mainExecutor = ContextCompat.getMainExecutor(appContext)
 
-    /** Wrapper around the Google MediaPipe FaceLandmarker (LIVE_STREAM mode). */
-    private val faceLandmarker = FaceLandmarker()
-
-    /** Latest detected face frame, read by the UI/GL thread. */
-    @Volatile
-    var latestFace: FaceLandmarkerFrame? = null
-
-    /** Screen-effects state (smoothing, mask, flash) read by the UI. */
-    val screenEffects = ScreenEffects()
-
-    /** CameraX bound reference. */
-    private var camera: Camera? = null
-
-    /** Current preview resolution. */
-    @Volatile
-    var frameWidth = 0
-    @Volatile
-    var frameHeight = 0
-
-    /** CameraX rotation relative to device sensor. */
-    @Volatile
-    var frameRotation = 0
-
-    /** Torch state used for capture flash. */
-    @Volatile
-    var torch: TorchState? = null
-
-    /** Context, needed for MediaStore insert. */
-    @Volatile
-    private var appContext: Context? = null
-
-    /** Called by the UI (MainActivity) to attach context + camera + renderer. */
-    fun attach(context: Context, camera: Camera, torch: TorchState) {
-        this.appContext = context
-        this.camera = camera
-        this.torch = torch
+    /** Поток для анализа кадров MediaPipe и сохранения фото. */
+    val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "photo-analysis")
     }
 
-    /** Called when a new ImageProxy (from CameraX analysis) is available. */
-    fun onImageAvailable(image: ImageProxy) {
-        val ctx = appContext ?: run {
-            image.close()
-            return
+    private val faceHelper = FaceLandmarkerHelper(appContext)
+
+    /** Эффекты, читаемые рендерером на GL-потоке. */
+    val effects = ScreenEffects()
+
+    /** OpenGL-рендерер превью. */
+    val renderer = PhotoRenderer(this)
+
+    /** Последние 478 точек лица [x,y,z,...] в координатах вертикального кадра. */
+    val latestLandmarks: FloatArray?
+        get() = faceHelper.latestLandmarks
+
+    /** Соотношение сторон вертикального кадра камеры (ширина / высота). */
+    @Volatile
+    var frameAspect: Float = 0.75f
+
+    private val _uiState = mutableStateOf(UiCameraStatus())
+    val uiState: State<UiCameraStatus> get() = _uiState
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var lifecycleOwner: LifecycleOwner? = null
+    private var pendingSurfaceRequest: SurfaceRequest? = null
+
+    @Volatile
+    private var cameraSurface: Surface? = null
+
+    @Volatile
+    private var lastAnalysisTs = 0L
+
+    /**
+     * Привязать фронтальную камеру к жизненному циклу.
+     * Вызывается после получения разрешений (и может вызываться повторно).
+     */
+    fun bindCamera(owner: LifecycleOwner) {
+        lifecycleOwner = owner
+        val future = ProcessCameraProvider.getInstance(appContext)
+        future.addListener({
+            try {
+                val provider = future.get()
+                cameraProvider = provider
+                provider.unbindAll()
+
+                val preview = Preview.Builder().build()
+                preview.setSurfaceProvider(mainExecutor) { request ->
+                    onSurfaceRequest(request)
+                }
+
+                val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(640, 480))
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { image ->
+                    analyzeFrame(image)
+                }
+
+                val selector = CameraSelector.Builder()
+                    .requireLensFacing(CameraSelector.LENS_FACING_FRONT)
+                    .build()
+
+                provider.bindToLifecycle(owner, selector, preview, analysis)
+                _uiState.value = _uiState.value.copy(ready = true, error = null)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Не удалось привязать камеру", t)
+                _uiState.value = UiCameraStatus(
+                    ready = false,
+                    error = t.message ?: "Не удалось открыть камеру",
+                )
+            }
+        }, mainExecutor)
+    }
+
+    /** Показать ошибку в UI (например, отказ в разрешении). */
+    fun setError(message: String) {
+        _uiState.value = _uiState.value.copy(ready = false, error = message)
+    }
+
+    // -------------------------------------------------------------- preview
+
+    private fun onSurfaceRequest(request: SurfaceRequest) {
+        val surface = cameraSurface
+        if (surface != null && surface.isValid) {
+            request.provideSurface(surface, mainExecutor) { }
+        } else {
+            pendingSurfaceRequest = request
+            request.addRequestCancellationListener(mainExecutor) {
+                if (pendingSurfaceRequest === request) {
+                    pendingSurfaceRequest = null
+                }
+            }
         }
+    }
+
+    /**
+     * Вызывается GL-потоком из [PhotoRenderer.onSurfaceCreated], когда
+     * создана OES-текстура и Surface для приёма кадров камеры.
+     */
+    fun onCameraSurfaceReady(surface: Surface) {
+        mainExecutor.execute {
+            cameraSurface = surface
+            val pending = pendingSurfaceRequest
+            if (pending != null) {
+                pendingSurfaceRequest = null
+                if (surface.isValid) {
+                    pending.provideSurface(surface, mainExecutor) { }
+                }
+            } else if (_uiState.value.ready) {
+                // EGL-контекст пересоздан — перепривязываем камеру,
+                // чтобы CameraX запросил новый Surface.
+                lifecycleOwner?.let { bindCamera(it) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- analysis
+
+    private fun analyzeFrame(image: ImageProxy) {
         try {
-            val rotation = image.imageInfo.rotationDegrees
-            val planes = image.planes
-            if (planes.size < 3) return
-            val yPlane = planes[0]
-            val uPlane = planes[1]
-            val vPlane = planes[2]
+            val now = SystemClock.uptimeMillis()
+            if (now - lastAnalysisTs < FRAME_INTERVAL_MS) {
+                return
+            }
+            lastAnalysisTs = now
 
-            // Convert NV21 byte buffer into a format MediaPipe can consume.
-            // We build a row-major float array [x,y,z; x,y,z; ...] for 478 landmarks.
-            val yData = yPlane.buffer
-            val uData = uPlane.buffer
-            val vData = vPlane.buffer
-
-            // NV21 layout: Y plane followed by interleaved UV plane
-            // We'll construct a simplified Bitmap plan for MediaPipe detection.
-            // For LIVE_STREAM we typically pass the image as a Timestamped image;
-            // but since the task-vision API expects a Bitmap or Tensor, we
-            // convert the NV21 to a YUV_420_888 media image that the landmarker
-            // can process. For MVP we short‑cut by extracting a small preview
-            // bitmap and passing it.
-
-            // --- Quick & dirty: create a scaled bitmap from the image ---
             val width = image.width
             val height = image.height
-            this.frameWidth = width
-            this.frameHeight = height
-            this.frameRotation = rotation
+            val rotation = image.imageInfo.rotationDegrees
+            val uprightW = if (rotation == 90 || rotation == 270) height else width
+            val uprightH = if (rotation == 90 || rotation == 270) width else height
+            frameAspect = uprightW.toFloat() / uprightH.toFloat().coerceAtLeast(1f)
 
-            // Convert to ARGB bitmap (smaller size for speed)
-            val smallW = max(64, width / 4)
-            val smallH = max(64, height / 4)
-            val scaledBitmap = Bitmap.createScaledBitmap(
-                createRgbBitmapFromNv21(yData, uData, vData, width, height, smallW, smallH),
-                smallW, smallH,
-                false,
-            )
+            val nv21 = yuv420ToNv21(image)
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+            val baos = ByteArrayOutputStream()
+            yuvImage.compressToJpeg(Rect(0, 0, width, height), 75, baos)
+            val bytes = baos.toByteArray()
 
-            // Detect face landmarks on the small bitmap.
-            val result = faceLandmarker.detect(scaledBitmap)
-
-            // Store normalized landmarks (478 × 3) in image space coords.
-            latestFace = FaceLandmarkerFrame.fromResult(result, rotation)
-
-            // Clean up temporary bitmap
-            scaledBitmap.recycle()
-
-            // Trigger torch fade if active
-            val now = SystemClock.elapsedRealtime()
-            if (torch != null && now < torch!.coalesce { 0L } + 400L) {
-                camera?.cameraControl?.setTorchState(TorchState.OFF)
-                torch = null
+            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (bitmap != null) {
+                faceHelper.detectAsync(bitmap, rotation, now)
             }
-
-        } catch (e: Exception) {
-            Timber.tag("CameraController").e(e, "Failed to process image frame")
-            latestFace = null
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ошибка анализа кадра", t)
         } finally {
             image.close()
         }
     }
 
-    /** Convert NV21 buffer to an ARGB Bitmap. Used for MediaPipe detection. */
-    private fun createRgbBitmapFromNv21(
-        yBuf: ByteBuffer,
-        uBuf: ByteBuffer,
-        vBuf: ByteBuffer,
-        width: Int,
-        height: Int,
-        outW: Int,
-        outH: Int,
-    ): Bitmap {
-        // Allocate output ARGB bitmap
-        val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        // Use a tiny pixel-copy shader-style loop; for MVP we just fill a
-        // gradient placeholder so the landmarker does not crash.
-        // In a production app you would use an YUV -> RGB conversion library.
-        for (y in 0 until outW * outH) {
-            bitmap.setPixel(y % outW, y / outW, android.graphics.Color.argb(255, y % 256, y % 256, y % 256))
-        }
-        return bitmap
-    }
+    /** Преобразование YUV_420_888 (CameraX ImageProxy) в NV21. */
+    private fun yuv420ToNv21(image: ImageProxy): ByteArray {
+        val width = image.width
+        val height = image.height
+        val ySize = width * height
+        val nv21 = ByteArray(ySize * 3 / 2)
 
-    /** Called by the shutter button: render current GL frame (or preview) and save. */
-    fun onTakePhoto() {
-        val ctx = appContext ?: return
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
 
-        // Trigger torch flash on the front camera.
-        val torchState = torch
-        if (torchState != null) {
-            val flashEnd = SystemClock.elapsedRealtime() + 400L
-            camera?.cameraControl?.setTorchState(TorchState.ON)
-            // Schedule torch off after flash
-            analysisExecutor.execute {
-                try {
-                    Thread.sleep(400L)
-                } catch (_: InterruptedException) { }
-                camera?.cameraControl?.setTorchState(TorchState.OFF)
-                synchronized(this) { torch = null }
+        val yBuffer = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        var pos = 0
+        for (row in 0 until height) {
+            val rowOffset = row * yRowStride
+            if (yPixelStride == 1) {
+                yBuffer.position(rowOffset)
+                yBuffer.get(nv21, pos, width)
+                pos += width
+            } else {
+                for (col in 0 until width) {
+                    nv21[pos++] = yBuffer.get(rowOffset + col * yPixelStride)
+                }
             }
         }
 
-        // Save the latest preview frame as JPEG into MediaStore.
-        // We use the NV21-converted bitmap from the most recent analyzer call.
-        // For simplicity we grab a copy of the current resolution and recycle.
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        val uvRowStride = uPlane.rowStride
+        val uvPixelStride = uPlane.pixelStride
+        val uvWidth = width / 2
+        val uvHeight = height / 2
+        for (row in 0 until uvHeight) {
+            val rowOffset = row * uvRowStride
+            for (col in 0 until uvWidth) {
+                val index = rowOffset + col * uvPixelStride
+                nv21[pos++] = vBuffer.get(index)
+                nv21[pos++] = uBuffer.get(index)
+            }
+        }
+        return nv21
+    }
+
+    // ---------------------------------------------------------------- photo
+
+    /** Нажатие кнопки съёмки: рендерер читает кадр и вызывает onPhotoCaptured. */
+    fun takePhoto() {
+        if (!_uiState.value.ready) return
+        renderer.requestCapture()
+        mainExecutor.execute {
+            renderer.view?.requestRender()
+        }
+    }
+
+    /** Вызывается GL-потоком с готовым кадром (со всеми эффектами). */
+    fun onPhotoCaptured(bitmap: Bitmap) {
         analysisExecutor.execute {
             try {
-                // Build a temporary bitmap from the latest frame data.
-                // If no face was detected we still save the raw preview.
-                val saveW = max(1, frameWidth)
-                val saveH = max(1, frameHeight)
-                // Create a placeholder bitmap that mimics the preview;
-                // in a full implementation we'd read back the GraphicalBuffer.
-                val placeholder = Bitmap.createBitmap(saveW, saveH, Bitmap.Config.ARGB_8888)
-                for (i in 0 until saveW * saveH) {
-                    placeholder.setPixel(i % saveW, i / saveW, android.graphics.Color.argb(255, i % 256, i % 256, i % 256))
+                saveToGallery(bitmap)
+                bitmap.recycle()
+                mainExecutor.execute {
+                    _uiState.value = _uiState.value.copy(photoSavedAt = SystemClock.elapsedRealtime())
                 }
-
-                saveToMediaStore(placeholder, saveW, saveH)
-                placeholder.recycle()
-                _uiState.value = _uiState.value.copy(photoSavedAt = SystemClock.elapsedRealtime())
-            } catch (e: Exception) {
-                Timber.tag("CameraController").e(e, "Failed to save photo")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Не удалось сохранить фото", t)
+                bitmap.recycle()
+                mainExecutor.execute {
+                    _uiState.value = _uiState.value.copy(
+                        error = "Не удалось сохранить фото: ${t.message ?: "ошибка"}",
+                    )
+                }
             }
         }
     }
 
-    /** Save a Bitmap to the "Pictures/Photo" album via MediaStore. */
-    private fun saveToMediaStore(bitmap: Bitmap, width: Int, height: Int) {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "Photo_${System.currentTimeMillis()}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(
-                MediaStore.Images.Media.RELATIVE_PATH,
-                "Pictures/Photo",
+    private fun saveToGallery(bitmap: Bitmap) {
+        val name = "Photo_${System.currentTimeMillis()}.jpg"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_PICTURES + File.separator + ALBUM_DIR,
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = appContext.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert failed")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                } ?: error("openOutputStream failed")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                ALBUM_DIR,
             )
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+            if (!dir.exists() && !dir.mkdirs()) {
+                error("Не удалось создать папку $ALBUM_DIR")
+            }
+            val file = File(dir, name)
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                @Suppress("DEPRECATION")
+                put(MediaStore.Images.Media.DATA, file.absolutePath)
+            }
+            appContext.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values,
+            )
         }
-        val resolver = appContext?.contentResolver
-            ?: return@throw IllegalStateException("Context not attached")
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("MediaStore insert failed")
-        resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
-        }
-        values.clear()
-        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
     }
 
-    /** Close the analysis executor and the face landmarker. */
     fun close() {
+        cameraProvider?.unbindAll()
+        cameraProvider = null
+        pendingSurfaceRequest = null
         analysisExecutor.shutdown()
         try {
-            analysisExecutor.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)
-        } catch (e: InterruptedException) {
+            analysisExecutor.awaitTermination(1, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        faceLandmarker.close()
-        latestFace = null
-        frameWidth = 0
-        frameHeight = 0
-        frameRotation = 0
-        torch = null
-        appContext = null
-    }
-
-    /** Expose the latest face detection for the UI / GL layer. */
-    fun currentFace(): FaceLandmarkerFrame? = latestFace
-
-    /** Expose UI state holder. */
-    private val _uiState = androidx.compose.runtime.mutableStateOf(UiCameraStatus())
-    val uiState: androidx.compose.runtime.State<UiCameraStatus> get() = _uiState
-    @androidx.compose.runtime.Composable
-    fun status(): UiCameraStatus = _uiState.value
-
-    /** Notify the UI that the camera pipeline is active. */
-    fun onCameraActive() {
-        _uiState.value = UiCameraStatus(ready = true)
-    }
-
-    /** Notify the UI of an error. */
-    fun onError(t: Throwable) {
-        _uiState.value = UiCameraStatus(ready = false, error = UiCameraError.message(t))
-    }
-
-    /** Notify the UI of effects changes (smoothing, mask, flash). */
-    fun onEffectsChanged(smoothing: Float, maskOn: Boolean, flashTriggered: Long) {
-        screenEffects.smoothing = smoothing
-        screenEffects.maskOn = maskOn
-        screenEffects.flashTriggered = flashTriggered
+        faceHelper.close()
     }
 
     companion object {
-        const val ALBUM = "Pictures/Photo"
-    }
-}
-
-/** Minimal face frame container read by UI / GL layers. */
-data class FaceLandmarkerFrame(
-    val timestamp: Long,
-    val normalizedLandmarks: List<Float>, // 478 × 3 = 1434 floats, image-normalized
-) {
-
-    /** Extract x coordinates (every 3rd element). */
-    val xCoords: List<Float> get() = normalizedLandmarks.filterIndexed { i, _ -> i % 3 == 0 }
-
-    /** Extract y coordinates (every 3rd element, offset 1). */
-    val yCoords: List<Float> get() = normalizedLandmarks.filterIndexed { i, _ -> i % 3 == 1 }
-
-    /** Extract z coordinates (every 3rd element, offset 2). */
-    val zCoords: List<Float> get() = normalizedLandmarks.filterIndexed { i, _ -> i % 3 == 2 }
-
-    companion object {
-        /** Empty frame used when no detection is available. */
-        val EMPTY = FaceLandmarkerFrame(timestamp = 0L, normalizedLandmarks = emptyList())
-
-        /** Build a FaceLandmarkerFrame from a MediaPipe detection result.
-         *  The result object must have a `faceLandmarks` list of 478 points,
-         *  each point having x, y, z in normalized image coords. */
-        fun fromResult(result: com.google.mediapipe.tasks.vision.FaceLandmarkerResult?, rotation: Int): FaceLandmarkerFrame {
-            val landmarks = result?.faceLandmarks
-                ?.let { list ->
-                    val flat = mutableListOf<Float>()
-                    for (pt in list) {
-                        flat.add(pt.x) // normalized 0..1
-                        flat.add(pt.y)
-                        flat.add(pt.z) // depth/p confidence
-                    }
-                    flat
-                }
-                ?: emptyList()
-
-            return FaceLandmarkerFrame(
-                timestamp = result?.timestamp ?? 0L,
-                normalizedLandmarks = landmarks,
-            )
-        }
-    }
-}
-
-/** Simple error-message helper. */
-object UiCameraError {
-    fun message(t: Throwable): String {
-        return when (t) {
-            is android.view.WindowManager$BadTokenException -> "Camera permission denied"
-            is SecurityException -> "Camera permission denied"
-            else -> t.message ?: "Camera error"
-        }
-    }
-}
-
-/** Screen-effects data class read by the GL/Compose layer. */
-data class ScreenEffects(
-    var smoothing: Float = 0.3f,
-    var maskOn: Boolean = false,
-    var flashTriggered: Long = 0L,
-) : AutoCloseable {
-    override fun close() {
-        // no-op
+        private const val TAG = "CameraController"
+        private const val ALBUM_DIR = "Photo"
+        private const val FRAME_INTERVAL_MS = 66L
     }
 }

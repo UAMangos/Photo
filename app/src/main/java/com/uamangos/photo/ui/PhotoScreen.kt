@@ -1,197 +1,187 @@
 package com.uamangos.photo.ui
 
-import android.content.Context
-import android.content.pm.PackageManager
-import android.Manifest
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.slider
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import android.opengl.GLSurfaceView
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.takeFileResult
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.uamangos.photo.camera.CameraController
-import com.uamangos.photo.ui.ScreenEffects
-import com.uamangos.photo.ui.UiCameraStatus
-import com.uamangos.photo.ui.UiCameraError
-import kotlin.math.floor
 
 @Composable
 fun PhotoScreen(
-    cameraController: CameraController,
-    onRetry: () -> Unit,
-    onEffectsChanged: (smoothing: Float, maskOn: Boolean, flashTriggered: Long) -> Unit,
-    onTakePhoto: () -> Unit,
+    controller: CameraController,
+    onRequestPermissions: () -> Unit,
 ) {
-    var smoothing by remember { mutableStateOf(cameraController.screenEffects.smoothing) }
-    var maskOn by remember { mutableStateOf(cameraController.screenEffects.maskOn) }
-
     val context = LocalContext.current
-    val cameraStatus = cameraController.uiState
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val status = controller.uiState.value
 
-    // Permission launcher
-    var cameraPermission by remember { mutableStateOf(false) }
-    val cameraPermissionLauncher: ActivityResultLauncher<String> = remember {
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            cameraPermission = granted
-            if (granted) {
-                // Bind camera after permission is granted
-                cameraController.attach(context, /* camera */ null, /* torch */ null)
+    var smoothing by remember { mutableFloatStateOf(controller.effects.smoothing) }
+    var maskEnabled by remember { mutableStateOf(controller.effects.maskEnabled) }
+
+    val glView = remember {
+        GLSurfaceView(context).apply {
+            setEGLContextClientVersion(3)
+            setEGLConfigChooser(8, 8, 8, 8, 0, 0)
+            preserveEGLContextOnPause = true
+            setRenderer(controller.renderer)
+            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+            controller.renderer.view = this
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> glView.onResume()
+                Lifecycle.Event.ON_PAUSE -> glView.onPause()
+                else -> Unit
             }
         }
-    }
-
-    // Attach camera when UI becomes ready
-    Effect(keys = listOf(cameraStatus)) {
-        if (cameraStatus.ready && !cameraPermission) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            glView.onPause()
         }
     }
 
-    Column(
+    LaunchedEffect(status.photoSavedAt) {
+        if (status.photoSavedAt > 0L) {
+            Toast.makeText(context, "Фото сохранено в галерею", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(color = androidx.compose.ui.graphics.Color.Black),
+            .background(Color.Black),
     ) {
-        // Camera preview area using PreviewView
-        Box(
+        AndroidView(
+            factory = { glView },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .weight(1f)
-                .background(Color.Black),
-        ) {
-            val previewView = PreviewView(context).apply {
-                setPreferredModel(PreviewView.PreferredModel.LEGACY)
-                // Set camera resolution
-                val preview = Preview.Builder()
-                    .setTargetResolution(640, 480)
-                    .build()
-                setPreview(preview)
-
-                val selector = CameraSelector.Builder()
-                    .requireLensFacing(CameraSelector.LENS_FACING_FRONT)
-                    .build()
-
-                ProcessCameraProvider.getInstance(context)
-                    .addListener({
-                        val provider = it.get()
-                        provider.unbindAll()
-                        provider.bindToLifecycle(
-                            this,
-                            selector,
-                            preview,
-                            ImageAnalysis.Builder()
-                                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                .build()
-                        )
-                    }, ContextCompat.getMainExecutor(context))
-            }
-
-            // Pass the previewView to the camera controller so it can bind
-            // and forward frames. We do this via a side-effect.
-            var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
-            previewViewRef = previewView
-
-            // Re-attach when view changes
-            cameraController.attach(context, null, null)
-
-            // The camera controller will bind on its own via onStart/onResume
-        }
-
-        // Bottom effects panel
-        Box(
-            modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .height(80.dp)
                 .background(
-                    androidx.compose.ui.graphics.Color(0xff1e1e1e.copyAlpha(0.9)),
-                ),
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color(0xB3000000)),
+                    ),
+                )
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // AR Mask toggle
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "AR Mask",
-                    style = MaterialTypography.h6,
-                    color = androidx.compose.ui.graphics.Color.White,
+                    text = "AR-маска",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
                 )
-                Spacer(Modifier.width(8.dp))
-                Slider(
-                    value = if (maskOn) 1f else 0f,
-                    onValueChange = { maskOn = it },
-                    enabled = cameraStatus.ready,
-                    modifier = Modifier.width(100.dp),
-                )
-                Chip(
-                    selected = maskOn,
-                    onSelected = { maskOn = !maskOn },
-                    label = { Text("On") },
-                )
-            }
-
-            // Skin smoothing slider
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(4.dp)
-                    .align(Alignment.End.Center),
-            ) {
-                Text(
-                    text = "Smoothness",
-                    style = MaterialTypography.h6,
-                    color = androidx.compose.ui.graphics.Color.White,
-                )
-                Spacer(Modifier.width(8.dp))
-                Slider(
-                    value = smoothing,
-                    onValueChange = { smoothing = it },
-                    enabled = cameraStatus.ready,
-                    modifier = Modifier.width(150.dp),
-                )
-                Text(
-                    text = "${smoothing.toInt()}",
-                    style = MaterialTypography.h6,
-                    color = androidx.compose.ui.graphics.Color.White,
-                    modifier = Modifier.width(30.dp),
-                )
-            }
-
-            // Capture button
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(24.dp),
-            ) {
-                FloatingActionButton(
-                    onClick = {
-                        onTakePhoto()
+                Switch(
+                    checked = maskEnabled,
+                    onCheckedChange = {
+                        maskEnabled = it
+                        controller.effects.maskEnabled = it
                     },
-                    modifier = Modifier.size(64.dp),
-                    backgroundColor = androidx.compose.ui.graphics.Color(0xff0066ff),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.CloudDownload,
-                        contentDescription = null,
-                        tint = androidx.compose.ui.graphics.Color.White,
-                    )
-                }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Сглаживание кожи",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Text(
+                    text = "${(smoothing * 100).toInt()}%",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+
+            Slider(
+                value = smoothing,
+                onValueChange = {
+                    smoothing = it
+                    controller.effects.smoothing = it
+                },
+                valueRange = 0f..1f,
+                colors = SliderDefaults.colors(
+                    thumbColor = Color(0xFF29B6F6),
+                    activeTrackColor = Color(0xFF29B6F6),
+                ),
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            FloatingActionButton(
+                onClick = { controller.takePhoto() },
+                shape = CircleShape,
+                containerColor = Color(0xFF29B6F6),
+                contentColor = Color.White,
+                modifier = Modifier.size(72.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.CameraAlt,
+                    contentDescription = "Сделать снимок",
+                    modifier = Modifier.size(34.dp),
+                )
             }
         }
+
+        UiCameraError(
+            status = status,
+            onRetry = onRequestPermissions,
+        )
     }
 }
